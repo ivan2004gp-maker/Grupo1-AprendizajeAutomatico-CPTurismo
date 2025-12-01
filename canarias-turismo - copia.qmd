@@ -1,0 +1,869 @@
+---
+title: "CP_Turismo"
+format: html
+editor: visual
+---
+
+#### Cargamos los paquetes
+
+```{r}
+
+# Librerías base para manipulación y EDA
+
+library(tidyverse)
+library(janitor)
+library(lubridate)
+library(skimr)
+library(GGally)
+library(ggplot2)
+
+
+# Framework de machine learning completo
+
+library(tidymodels)
+
+
+# Modelos específicos
+
+library(glmnet)       # Elastic Net (penalización)
+library(ranger)       # Random Forest rápido
+library(xgboost)      # XGBoost
+library(kernlab)      # SVM
+
+
+# Preprocesamiento avanzado
+
+library(themis)       # Para tratar desbalanceo (SMOTE, ROSE…)
+library(recipes)      # Para preparar recetas de datos
+
+
+# Interpretabilidad
+
+library(vip)          # Variable Importance Plot
+library(DALEX)        # Explicabilidad (SHAP-like)
+library(iml)          # Alternativa interpretabilidad
+
+
+# Validación y tuning
+
+library(finetune)     # tuning bayesiano
+library(doParallel)   # paralelización para acelerar CV
+
+
+# Exportación/reporting
+
+library(knitr)
+library(kableExtra)
+
+```
+
+#### Carga de Datos
+
+```{r}
+
+carpeta_csv <- "C:/Users/Hp/Documents/ML-Rstudio/data"
+
+csvs <- list.files(
+  carpeta_csv,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+# Leer todos los CSV
+egt_raw <- csvs |> 
+  map_df(~ read_csv(.x, locale = locale(encoding = "Latin1"), show_col_types = FALSE)) |>
+  clean_names()
+
+egt_raw |> glimpse()
+
+```
+
+#### Vistazo general de los datos
+
+```{r}
+
+skimr::skim(egt_raw)
+
+```
+
+#### Numero de nas y %
+
+```{r}
+library(tidyverse)
+
+na_resumen <- egt_raw |>
+  summarise(across(everything(), ~ sum(is.na(.)))) |>
+  pivot_longer(
+    everything(),
+    names_to  = "variable",
+    values_to = "na_count"
+  ) |>
+  mutate(
+    na_prop = na_count / nrow(egt_raw)
+  ) |>
+  arrange(desc(na_prop))
+
+# Ver las 30 variables con MÁS NAs
+na_resumen |> slice_head(n = 30)
+
+```
+
+#### Eliminamos las variables con una proporción de NAs \> 45% (pto. corte)
+
+```{r}
+
+# 1. Calcular % de NA por variable
+na_resumen <- egt_raw |>
+  summarise(across(everything(), ~ mean(is.na(.)))) |>
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "na_prop"
+  )
+
+# 2. Seleccionar variables con más del 45% de NA
+vars_muchos_na <- na_resumen |>
+  filter(na_prop > 0.45) |>
+  pull(variable)
+
+vars_muchos_na   # ver qué columnas se van a eliminar
+
+# 3. Eliminar esas variables del dataset
+egt_step1 <- egt_raw |>
+  select(-all_of(vars_muchos_na))
+
+# 4. Ver resultado
+egt_step1 |> glimpse()
+
+```
+
+#### Eliminamos variables que nos den información directa sobre si ha comprado un vuelo o no para evitar "fuga de datos"
+
+##### Quitamos esas variables porque cuentan cosas que ocurren después de que el turista ya ha comprado el vuelo, como el gasto real, las actividades que hizo o su nivel de satisfacción. Si las dejáramos, el modelo estaría usando información del “futuro”, algo que en la realidad no sabremos en el momento de predecir. Eso haría que el modelo pareciera muy bueno, pero no serviría para tomar decisiones reales. También eliminamos identificadores como numero_cuestionario o peso porque no explican nada sobre el comportamiento del turista.
+
+```{r}
+
+library(dplyr)
+
+# Variables ID (no se pueden usar como predictores)
+vars_id <- c(
+  "numero_cuestionario",
+  "peso"
+)
+
+# Variables de FUGA DIRECTA (costes, satisfacción, compra, paquete, servicios…)
+vars_fuga_directa <- c(
+  # Costes y paquete
+  "coste_paquete_euros",
+  "coste_vuelos_euros", "gratis_vuelos",
+  "coste_aloj_euros",   "gratis_aloj",
+  "gasto_euros",
+  
+  # Satisfacción y lealtad (resultado del viaje)
+  "satisfaccion",
+  "calificar_experiencia",
+  "volver_a_canarias",
+  "recomendar_canarias",
+  
+  # Fuga directa del proceso de compra / paquete
+  "compra_aloj",
+  "paquete_turistico",
+  "tipo_pension",
+  "compannia_viaje_organz",
+  
+  # Servicios contratados (normalmente parte del paquete)
+  "serv_ninguno",
+  "serv_excursiones",
+  "serv_transfers",
+  "serv_alq_vehiculo",
+  "serv_otros",
+  "serv_otros_b_cod",
+  
+  # Noches y pernoctas (configuración del paquete)
+  "noches_lz", "noches_fv", "noches_gc", "noches_tf",
+  "noches_lg", "noches_lp", "noches_eh", "noches_crucero", "noches",
+  "sin_pernoctar_lz", "sin_pernoctar_fv", "sin_pernoctar_gc",
+  "sin_pernoctar_tf", "sin_pernoctar_lg", "sin_pernoctar_lp",
+  "sin_pernoctar_eh"
+)
+
+# Dataset limpio de IDs y fugas
+egt_ml <- egt_step1 |>
+  select(
+    # quitamos IDs
+    -all_of(vars_id),
+    # quitamos fugas directas
+    -all_of(vars_fuga_directa),
+    # quitamos familias completas de fuga (gastos, actividades, sitios, percepciones)
+    -starts_with("desglose_"),    # desglose de gastos
+    -starts_with("activ_"),       # actividades realizadas
+    -starts_with("visita_sitio_"),# sitios visitados
+    -starts_with("medida_")       # percepciones/calidad/masificación/etc.
+  )
+
+egt_ml |> glimpse()
+
+```
+
+#### Entendiendo la variable objetivo
+
+```{r}
+
+# Transformar compra_vuelo en binaria DIRECTO / NO_DIRECTO 
+
+egt_ml <- egt_ml %>%
+  mutate(
+    compra_vuelo = case_when(
+      compra_vuelo == "DIRECTO" ~ "DIRECTO",
+      TRUE                      ~ "NO_DIRECTO"
+    ),
+    compra_vuelo = factor(compra_vuelo,
+                          levels = c("DIRECTO", "NO_DIRECTO"))
+  )
+
+# Frecuencias absolutas
+
+table(egt_ml$compra_vuelo)
+
+# Proporciones
+
+prop.table(table(egt_ml$compra_vuelo))
+
+# Gráfico sencillo
+
+ggplot(egt_ml, aes(x = compra_vuelo)) +
+  geom_bar() +
+  labs(
+    title = "Distribución de la compra del vuelo",
+    x = "Tipo de compra del vuelo",
+    y = "Número de turistas"
+  ) +
+  theme_minimal(base_size = 14)
+
+```
+####Grafico variable objetivo-personas
+
+```{r}
+
+# --- Gráfico: personas_total vs compra_vuelo ---
+ggplot(egt_ml, aes(x = compra_vuelo, y = personas_total, fill = compra_vuelo)) +
+  geom_violin(trim = FALSE, alpha = 0.6) +
+  geom_boxplot(width = 0.2, outlier.alpha = 0, color = "black") +
+  labs(
+    title = "Distribución del número de personas según tipo de compra del vuelo",
+    x = "Tipo de compra del vuelo",
+    y = "Personas totales en el grupo"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+```
+##### Interpretación: La gráfica muestra una relación clara entre el tamaño del grupo y la forma de compra del vuelo. Los viajeros que adquieren el billete de forma directa suelen viajar en grupos pequeños, principalmente solos o en pareja, lo que se refleja en una distribución mucho más concentrada y con menor variabilidad. En cambio, los grupos más numerosos tienden a utilizar canales no directos, como turoperadores o agencias, y presentan una distribución más dispersa, con colas hacia valores altos de personas. En conjunto, esto indica que el tamaño del grupo es un factor decisivo en el canal de compra: cuanto mayor es el grupo, menor es la probabilidad de que el vuelo se compre directamente.
+
+#### Grafica compra vuelo directo o no (densidad), por trimestre
+
+```{r}
+
+egt_ml %>%
+  group_by(trimestre, compra_vuelo) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(trimestre) %>%
+  mutate(prop = n / sum(n)) %>%
+  ggplot(aes(x = trimestre, y = prop, color = compra_vuelo, group = compra_vuelo)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 3) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Evolución trimestral del tipo de compra del vuelo",
+    x = "Trimestre",
+    y = "Proporción"
+  ) +
+  theme_minimal(base_size = 10)
+
+```
+##### El gráfico muestra que la forma de comprar el vuelo cambia ligeramente según el trimestre, pero sin diferencias extremas. En algunos periodos, como el verano de 2023 y 2024, destaca un poco más la compra NO_DIRECTA, algo típico de los meses vacacionales cuando muchas familias usan paquetes o agencias. En otros momentos, como principios de 2024 y 2025, la compra DIRECTA sube ligeramente, reflejando viajes más espontáneos o gestionados por cuenta propia. En general, ambos tipos de compra se mueven muy parecidos a lo largo del tiempo, con pequeñas oscilaciones estacionales.
+
+#### Preprocesado para Lasso/demas modelos
+
+```{r}
+library(tidymodels)
+
+rec <- recipe(compra_vuelo ~ ., data = egt_ml) %>%
+  
+  # asegurar factores
+  step_string2factor(all_nominal_predictors()) %>%
+  
+  # 1) eliminar varianza cero / casi cero
+  step_zv(all_predictors()) %>%
+  step_nzv(all_predictors()) %>%
+  
+  # 2) imputar NA
+  step_impute_mean(all_numeric_predictors()) %>%
+  step_impute_mode(all_nominal_predictors()) %>%
+  
+  # 3) corregir sesgo en numéricas
+  step_YeoJohnson(all_numeric_predictors()) %>%
+  
+  # 4) estandarizar numéricas
+  step_normalize(all_numeric_predictors()) %>%
+  
+  # 5) agrupar categorías raras
+  step_other(all_nominal_predictors(), threshold = 0.01) %>%   # 1% como referencia
+  
+  # 6) codificar dummies y eliminar variables muy correlacionadas
+  step_dummy(all_nominal_predictors())
+
+```
+
+#### Lasso
+
+```{r}
+set.seed(123)
+
+# speed up computation with parallel processing (optional)
+library(doParallel)
+all_cores <- parallel::detectCores(logical = FALSE)
+registerDoParallel(cores = all_cores)
+
+# 1) División train/test (80/20) estratificada -------------------
+
+egt_split <- initial_split(egt_ml,
+                           prop   = 0.8,
+                           strata = compra_vuelo)
+
+egt_train <- training(egt_split)
+egt_test  <- testing(egt_split)
+
+# 2) Validación cruzada sobre el train ---------------------------
+
+egt_folds <- vfold_cv(egt_train,
+                      v      = 5,
+                      strata = compra_vuelo)
+
+# 3) Especificación LASSO (logística)
+#    penalty = λ, mixture = 1 (α = 1 → LASSO) --------------------
+
+lasso_spec <- logistic_reg(
+  penalty = tune(),   # lambda
+  mixture = 1         # alpha fijo = 1 → LASSO
+) %>%
+  set_engine("glmnet") %>%
+  set_mode("classification")
+
+# 4) Workflow ----------------------------------------------------
+
+lasso_wf <- workflow() %>%
+  add_recipe(rec) %>%        # tu receta de preprocesado
+  add_model(lasso_spec)
+
+# 5) Grid de hiperparámetros (solo λ) ----------------------------
+
+lasso_grid <- grid_regular(
+  penalty(range = c(-4, 0)),   # 10^-4 a 10^0 (ajústalo si quieres)
+  levels  = 20                 # nº de lambdas
+)
+
+# 6) Tuning con validación cruzada -------------------------------
+
+lasso_tune <- lasso_wf %>%
+  tune_grid(
+    resamples = egt_folds,
+    grid      = lasso_grid,
+    metrics   = metric_set(roc_auc, accuracy),
+    control   = control_grid(
+      verbose = TRUE
+    )
+  )
+
+# Ver los mejores según AUC --------------------------------------
+
+show_best(lasso_tune, metric = "roc_auc")
+
+```
+
+#### Metricas mejor modelo Lasso sobre el test vs cv-auc
+
+```{r}
+
+## Métricas mejor modelo LASSO (CV + Test)
+
+# 1) Seleccionar mejor LASSO según AUC (validación cruzada)
+best_lasso <- select_best(lasso_tune, metric = "roc_auc")
+
+# 2) Guardar AUC medio de CV
+cv_auc_lasso <- best_lasso$mean
+
+# 3) Finalizar workflow con hiperparámetros óptimos
+final_lasso <- finalize_workflow(lasso_wf, best_lasso)
+
+# 4) Ajustar el modelo solo con los datos de entrenamiento
+fit_lasso <- fit(final_lasso, egt_train)
+
+# 5) Evaluar en el test set
+results_lasso <- predict(fit_lasso, egt_test, type = "prob") %>%
+  bind_cols(predict(fit_lasso, egt_test, type = "class")) %>%  # predicción de clase
+  bind_cols(egt_test %>% select(compra_vuelo)) %>%             # ground truth
+  metrics(
+    truth   = compra_vuelo,
+    estimate = .pred_class,
+    .pred_DIRECTO
+  )
+
+# 6) Extraer AUC en test
+auc_test_lasso <- results_lasso %>%
+  filter(.metric == "roc_auc") %>%
+  pull(.estimate)
+
+# 7) Tabla comparando CV-AUC vs Test-AUC
+compare_auc_lasso <- tibble(
+  CV_AUC   = cv_auc_lasso,
+  TEST_AUC = auc_test_lasso
+)
+
+# Mostrar resultados
+best_lasso          # hiperparámetros óptimos + CV AUC
+results_lasso       # métricas en test (accuracy, AUC, etc.)
+compare_auc_lasso   # comparación CV vs Test
+
+```
+
+#### Evaluacion Generalizacion Lasso
+
+##### El modelo LASSO no muestra evidencias de sobreajuste. La métrica ROC-AUC obtenida en validación cruzada (0.835) es prácticamente igual a la alcanzada en el conjunto de test (0.835). Esto indica una excelente capacidad de generalización y un ajuste adecuado del valor de penalización.”
+
+#### Importancia de las variables
+
+```{r}
+
+## Importancia de variables LASSO
+
+# 1) Extraer coeficientes del modelo LASSO
+lasso_coefs <- fit_lasso %>%
+  extract_fit_parsnip() %>%
+  tidy(penalty = best_lasso$penalty) %>%
+  filter(term != "(Intercept)") %>%          # quitar intercepto
+  mutate(abs_est = abs(estimate)) %>%        # importancia absoluta
+  arrange(desc(abs_est))                     # ordenar por importancia
+
+# 2) Filtrar solo las variables seleccionadas (coef ≠ 0)
+lasso_selected <- lasso_coefs %>% 
+  filter(estimate != 0)
+
+# Mostrar tabla completa ordenada
+lasso_selected
+
+# 3) Gráfico TOP 20 variables más importantes
+
+lasso_selected %>% 
+  slice_head(n = 20) %>%
+  ggplot(aes(x = abs_est, y = reorder(term, abs_est))) +
+  geom_col(fill = "steelblue") +
+  theme_minimal(base_size = 8) +
+  labs(
+    title = "Top 20 Variables Más Importantes (Modelo LASSO)",
+    x = "|Coeficiente| (Importancia)",
+    y = "Variable"
+  )
+
+```
+
+#### Variables escogidas por Lasso
+
+```{r}
+
+# Extraer coeficientes y quedarnos solo con coef ≠ 0
+lasso_vars <- fit_lasso %>%
+  extract_fit_parsnip() %>%
+  tidy(penalty = best_lasso$penalty) %>%     # aplicar el lambda óptimo
+  filter(term != "(Intercept)") %>%          # quitar intercepto
+  filter(estimate != 0) %>%                  # SOLO variables seleccionadas
+  arrange(desc(abs(estimate))) %>%           # ordenar por importancia
+  pull(term)                                 # sacar solo los nombres
+
+# Mostrar variables seleccionadas
+lasso_vars
+
+```
+
+```{r}
+# Variables seleccionadas por Lasso
+n_vars_lasso <- sum(lasso_coefs$estimate != 0)
+cat("\nVariables seleccionadas por Lasso:", n_vars_lasso, "de", nrow(lasso_coefs), "\n")
+```
+
+#### Seleccion variables para los modelos de aprendizaje supervisado
+
+##### Seleccionaremos las top40 variables con mayor importancia dentro de las seleccionadas por LASSO.
+
+```{r}
+
+library(dplyr)
+library(broom)
+
+# -----------------------------------------------
+# 1) SACAR COEFICIENTES DEL LASSO ENTRENADO
+# -----------------------------------------------
+
+# 1.1 Extraemos el ajuste parsnip del workflow entrenado
+ajuste_lasso <- fit_lasso %>% 
+  extract_fit_parsnip()
+
+# 1.2 Lo pasamos a tibble con tidy()
+coef_lasso <- tidy(ajuste_lasso)
+
+# (opcional) ver qué columnas tiene
+print(head(coef_lasso))
+
+# 1.3 Quitamos el intercepto y los coeficientes = 0
+coef_lasso_filtrado <- coef_lasso %>% 
+  dplyr::filter(term != "(Intercept)",
+                estimate != 0)
+
+# -----------------------------------------------
+# 2) QUEDARSE SOLO CON LOS TOP 40 POR |COEF|
+# -----------------------------------------------
+vars_top40 <- coef_lasso_filtrado %>% 
+  arrange(desc(abs(estimate))) %>% 
+  slice_head(n = 40) %>% 
+  pull(term)
+
+print(length(vars_top40))
+print(vars_top40)
+
+# -----------------------------------------------
+# 3) IMPRIMIR LAS 40 VARIABLES COMO VECTOR PEGABLE
+# -----------------------------------------------
+cat(
+  "\nvars_lasso_top40 <- c(\n  ",
+  paste(sprintf('\"%s\"', vars_top40), collapse = ",\n  "),
+  "\n)\n"
+)
+
+```
+
+```{r}
+
+receta_top40 <- rec %>% 
+  step_select(all_outcomes(), all_of(vars_top40))
+
+vars_top40
+
+```
+
+#### Modelos cv y best
+
+```{r}
+
+
+# 1) ESPECIFICACIONES DE LOS MODELOS (simplificadas)
+
+library(discrim)
+library(klaR)
+library(naivebayes)
+
+## RANDOM FOREST (pocos hiperparámetros + 500 árboles)
+rf_spec <- rand_forest(
+  trees = 15,
+  mtry  = tune(),
+  min_n = tune()
+) %>% 
+  set_engine("ranger", importance = "impurity") %>% 
+  set_mode("classification")
+
+rf_wflow_top40 <- workflow() %>% 
+  add_model(rf_spec) %>% 
+  add_recipe(receta_top40)
+
+## XGBOOST (solo 3 hiperparámetros)
+xgb_spec <- boost_tree(
+  trees      = 15,
+  learn_rate = tune(),
+  tree_depth = tune(),
+  min_n      = tune()
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+
+xgb_wflow_top40 <- workflow() %>% 
+  add_model(xgb_spec) %>% 
+  add_recipe(receta_top40)
+
+## Naive-Bayes (un hiperparámetro)
+nb_spec <- naive_Bayes(
+  smoothness = tune()
+) %>%
+  set_engine("naivebayes") %>%
+  set_mode("classification")
+
+nb_wflow_top40 <- workflow() %>% 
+  add_model(nb_spec) %>% 
+  add_recipe(receta_top40)
+
+# =====================================================
+# 2) GRIDS MUY PEQUEÑOS (RÁPIDOS)
+# =====================================================
+
+rf_grid <- grid_regular(
+  mtry(range  = c(5, 20)),
+  min_n(range = c(5, 50)),
+  levels = 3
+)
+
+xgb_grid <- grid_random(
+  learn_rate(range = c(0.01, 0.3)),
+  tree_depth(range = c(3L, 8L)),
+  min_n(range = c(5L, 30L)),
+  size = 8    # ← EXACTAMENTE 8 combinaciones
+)
+
+nb_grid <- grid_regular(
+  smoothness(range = c(0, 5)),
+  levels = 5
+)
+
+# =====================================================
+# 3) TUNE GRID CON EGT_FOLDS 
+# =====================================================
+
+ctrl <- control_grid(
+  verbose = TRUE,        
+)
+
+rf_tuned_top40 <- tune_grid(
+  rf_wflow_top40,
+  resamples = egt_folds,
+  metrics   = metric_set(roc_auc, accuracy),
+  grid      = rf_grid,
+  control   = ctrl
+)
+
+xgb_tuned_top40 <- tune_grid(
+  xgb_wflow_top40,
+  resamples = egt_folds,
+  metrics   = metric_set(roc_auc, accuracy),
+  grid      = xgb_grid,
+  control   = ctrl
+)
+
+nb_tuned_top40 <- tune_grid(
+  nb_wflow_top40,
+  resamples = egt_folds,
+  metrics   = metric_set(roc_auc, accuracy),
+  grid      = nb_grid,
+  control   = ctrl
+)
+
+# ---- Mejores filas (top 1) de cada modelo ----
+best_rf_metrics <- show_best(rf_tuned_top40,  metric = "roc_auc", n = 1)
+best_xgb_metrics <- show_best(xgb_tuned_top40, metric = "roc_auc", n = 1)
+best_nb_metrics <- show_best(nb_tuned_top40, metric = "roc_auc", n = 1)
+
+best_rf_metrics
+best_xgb_metrics
+best_nb_metrics
+
+```
+
+#### El mejor modelo (\>AUC_ROC)
+
+```{r}
+
+library(dplyr)
+library(tidyr)
+
+
+get_best_two_metrics <- function(tuned_object, nombre_modelo) {
+  mets <- tuned_object %>% collect_metrics()
+  
+  # Filtramos solo ROC AUC y ordenamos
+  mets_roc <- mets %>% 
+    filter(.metric == "roc_auc") %>% 
+    arrange(desc(mean))
+  
+  # Configuración ganadora (primera fila tras ordenar)
+  best_cfg <- mets_roc$.config[1]
+  roc_val  <- mets_roc$mean[1]
+  
+  # Accuracy asociada a esa misma configuración
+  acc_val <- mets %>% 
+    filter(.config == best_cfg, .metric == "accuracy") %>% 
+    pull(mean)
+  
+  tibble(
+    modelo   = nombre_modelo,
+    roc_auc  = roc_val,
+    accuracy = acc_val
+  )
+}
+tabla_comparativa <- bind_rows(
+  get_best_two_metrics(rf_tuned_top40,  "Random Forest"),
+  get_best_two_metrics(xgb_tuned_top40, "XGBoost"),
+  get_best_two_metrics(nb_tuned_top40,  "Naive Bayes")
+)
+
+tabla_comparativa
+
+
+```
+
+##### El modelo con mayor AUC-ROC es Random Forest, que además presenta la mayor accuracy asociada entre los modelos evaluados. Esto indica que Random Forest es el modelo con mejor capacidad de discriminación entre las clases DIRECTO y NO_DIRECTO de la variable compra_vuelo, por lo que lo seleccionamos como modelo final del estudio.
+
+#### Gráfico Hiperparametros RF
+
+```{r}
+# Visualizar resultados
+autoplot(rf_tuned_top40)
+```
+
+
+#### Prediccion test RF
+
+```{r}
+
+# -------------------------------------------
+# 1) Seleccionar los mejores hiperparámetros según ROC AUC
+# -------------------------------------------
+mejores_rf <- rf_tuned_top40 %>% 
+  select_best(metric = "roc_auc")
+
+mejores_rf
+# Esto te mostrará los valores óptimos de mtry y min_n
+
+# -------------------------------------------
+# 2) Finalizar workflow con los mejores valores
+# -------------------------------------------
+rf_final_wflow <- rf_wflow_top40 %>%
+  finalize_workflow(mejores_rf)
+
+# -------------------------------------------
+# 3) Ajustar el modelo final y evaluar en el test
+#    last_fit = entrena en train + evalúa en test
+# -------------------------------------------
+rf_last_fit <- rf_final_wflow %>%
+  last_fit(split = egt_split)
+
+# -------------------------------------------
+# 4) Métricas finales en TEST
+# -------------------------------------------
+rf_last_fit %>% collect_metrics()
+
+# -------------------------------------------
+# 5) Predicciones del modelo final (si las quieres)
+# -------------------------------------------
+rf_preds <- rf_last_fit %>% 
+  collect_predictions()
+
+head(rf_preds)
+
+
+```
+
+#### Evaluación de la generalización (sobreajuste) del modelo
+
+##### El Random Forest no presenta signos de sobreajuste. El AUC obtenido en validación cruzada (0.8285) es prácticamente igual al AUC obtenido en el conjunto de test (0.8285). La diferencia es inferior a 0.0001, lo que indica una excelente capacidad de generalización del modelo.
+
+#### Matriz de confusion (mejor modelo)
+
+```{r}
+
+# Obtener predicciones del last_fit
+rf_preds <- rf_last_fit %>% 
+  collect_predictions()
+
+# Matriz de confusión
+rf_preds %>% 
+  conf_mat(truth = compra_vuelo, estimate = .pred_class)
+
+```
+
+```{r}
+
+library(tibble)
+
+# Valores calculados desde tu matriz de confusión
+sensibilidad  <- 0.748
+especificidad <- 0.751
+precision     <- 0.741
+f1_score      <- 0.744
+
+# Crear tabla
+tabla_metricas <- tibble(
+  `Métrica` = c(
+    "Sensibilidad / Recall (DIRECTO)",
+    "Especificidad (NO_DIRECTO)",
+    "Precisión (DIRECTO)",
+    "F1-score"
+  ),
+  `Valor` = c(
+    sensibilidad,
+    especificidad,
+    precision,
+    f1_score
+  )
+)
+
+tabla_metricas
+
+```
+
+##### Interpretación: El Random Forest muestra un rendimiento equilibrado y sólido en la clasificación de COMPRA_VUELO. La sensibilidad (0.748) y la especificidad (0.751) son prácticamente idénticas, lo que indica que el modelo detecta con la misma eficacia tanto a los viajeros que compran DIRECTO como a los que no. La precisión (0.741) refleja que la mayoría de las predicciones positivas son correctas, y el F1-score (0.744) confirma un buen balance entre acierto y cobertura. En conjunto, estas métricas muestran que el modelo es estable, no está sesgado hacia ninguna clase y proporciona un desempeño fiable sobre el conjunto de test.
+
+#### Visualización Matriz Confusion
+
+```{r}
+# Visualización
+
+# 1) Sacar la matriz de confusión sobre el test
+cm_rf_test <- rf_last_fit %>%           # tu objeto last_fit
+  collect_predictions() %>%
+  conf_mat(truth = compra_vuelo,
+           estimate = .pred_class)
+
+cm_rf_test   # aquí deberías ver la tabla 2x2
+
+# 2) Visualización en heatmap
+autoplot(cm_rf_test, type = "heatmap")
+
+```
+
+#### Importancia Variables
+
+```{r}
+library(vip)
+
+# 0) Modelo con importance (asegúrate de ejecutar esto AHORA)
+rf_spec_imp <- rand_forest(
+  trees = 15,
+  mtry  = tune(),
+  min_n = tune()
+) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("classification")
+
+rf_wflow_top40_imp <- workflow() %>%
+  add_model(rf_spec_imp) %>%
+  add_recipe(receta_top40)
+
+# 1) Reutilizamos los mejores hiperparámetros del tuning antiguo
+mejores_rf <- rf_tuned_top40 %>%
+  select_best(metric = "roc_auc")
+
+# 2) Workflow final con importance
+rf_final_wflow_imp <- rf_wflow_top40_imp %>%
+  finalize_workflow(mejores_rf)
+
+# 3) Ajustar en el TRAIN
+rf_final_fit_imp <- rf_final_wflow_imp %>%
+  fit(data = egt_train)
+
+# 4) Importancia de variables
+rf_final_fit_imp %>%
+  extract_fit_parsnip() %>%
+  vip(num_features = 20)
+
+
+```
+
+##### Conclusiones: Las variables con mayor importancia en el modelo indican qué factores son más determinantes para predecir el tipo de compra del vuelo. En este caso, destacan el canal de contratación del turoperador/agencia, la categoría del alojamiento y algunos países de destino u origen, junto con variables como las visitas totales a Canarias. Esto no significa que estas variables “expliquen” directamente la compra del vuelo, sino que son las que más ayudan al modelo a distinguir entre un vuelo DIRECTO y uno NO_DIRECTO. Por tanto, si queremos entender o mejorar la predicción, debemos fijarnos especialmente en estos factores: el tipo de alojamiento elegido, la presencia o no de intermediarios en el viaje, la familiaridad del turista con el destino y ciertos patrones vinculados al país de residencia o nacionalidad. Son estos elementos los que el modelo considera más útiles para separar claramente los dos tipos de compradores.
+
+##### Recomendaciones: A partir de las variables que el modelo identifica como más relevantes para predecir quién compra un vuelo DIRECTO, Iberia debería orientar su estrategia comercial hacia turistas independientes, aquellos que no utilizan turoperadores y que tienden a alojarse en apartamentos, viviendas vacacionales o alojamientos particulares. Este perfil muestra mayor autonomía en la planificación del viaje y una menor dependencia de paquetes organizados, lo que los convierte en el público con mayor probabilidad de elegir vuelos directos. Además, los turistas con experiencia previa en Canarias —es decir, quienes han visitado el destino varias veces— también son un segmento muy receptivo: ya conocen la logística del viaje y optan por reservar directamente con la aerolínea. Iberia debería concentrar su promoción en estos grupos mediante campañas digitales personalizadas, acuerdos con plataformas de vivienda vacacional, remarketing dirigido a repetidores del destino y ofertas específicas para viajeros que ya muestran patrones de decisión autónomos. Este enfoque aumentaría la captación de clientes con mayor predisposición natural a comprar vuelos directos.
